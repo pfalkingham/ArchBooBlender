@@ -3,44 +3,73 @@
 import bpy 
 import math
 import bmesh
-import numpy as np
-from mathutils import Vector
-from mathutils import Euler
+from mathutils import Vector, Euler
 
 def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_name):
     print("Booleaning and calculating variables")
+    
+#First up, select my_track_name, duplicate it, and rename the duplicate:
+
+#oldCODE
+#    # Select the object by name
+#    obj = bpy.context.scene.objects.get (my_track_name)
+#    # Deselect all other objects
+#    bpy.ops.object.select_all (action='DESELECT')
+#    # Make the object active and selected
+#    bpy.context.view_layer.objects.active = obj
+#    obj.select_set (True)
+#    # Duplicate the object in place
+#    bpy.ops.object.duplicate_move ()
+#    # Get the duplicate object
+#    dup = bpy.context.active_object
+#    # Rename the duplicate object
+#    dup.name = new_object_name
+#    
+
+##Next, we want to boolean the prism and the object to create our arch:  #this may need an if statement for foot or track
+#    # Get the prism object by name
+#    prism = bpy.context.scene.objects.get ("prism")
+#    # Add a boolean modifier to the duplicate object
+#    bool = dup.modifiers.new (name="Boolean", type="BOOLEAN")
+#    # Set the modifier operation to difference
+#    bool.operation = "INTERSECT"
+#    # Set the modifier object to prism
+#    bool.object = prism
+#    #turn on self intersection:
+#    bool.use_self = True
+#    # Apply the modifier
+#    bpy.ops.object.modifier_apply ({"object": dup}, modifier=bool.name) #We could comment this out to make things reversible.
+#    #make prism and original object invisible in the viewport:
+#    prism.hide_set(True)
+#    obj.hide_set(True)
+
 
     #Set object and prism:
-    obj = bpy.context.scene.objects.get (my_track_name)
-    pris = bpy.context.scene.objects.get("prism")    
-        
-        
-    #make prism selectable (temporarily):
-    bpy.ops.object.select_all(action='DESELECT')
-    pris.hide_select = False
+    context = bpy.context
+    view_layer = context.view_layer
+    obj = context.scene.objects.get (my_track_name)
+    pris = context.scene.objects.get("prism")
+    if obj is None or obj.type != 'MESH':
+        raise RuntimeError("Model '%s' is not a mesh in this scene" % my_track_name)
+    if pris is None:
+        raise RuntimeError("No prism found - press 'Setup Prism' first")
+    for name in ("mpLocatorA", "mpLocatorB", "heelLocator", "aUp", "bUp", "orientationLocator"):
+        if context.scene.objects.get(name) is None:
+            raise RuntimeError("Locator '%s' is missing - press 'Setup Prism' again" % name)
+
+    #make sure the prism is visible and up to date before we read it
     pris.hide_set(False)
-    pris.select_set(True)
-    bpy.context.view_layer.objects.active = pris
+    view_layer.update()
+    depsgraph = context.evaluated_depsgraph_get()
 
-    #duplicate the prism
-    bpy.ops.object.duplicate_move()
-    dup = bpy.context.active_object
-    #rename the duplicate prism to new_object_name
-    dup.name = new_object_name
-
-    #reset hidden/selectable status on original prism:
-    pris.hide_select = True
-
-    #apply all modifiers on duplicate prism:
-    if dup and dup.type == 'MESH':
-        bpy.context.view_layer.objects.active = dup
-        bpy.ops.object.convert(target='MESH')
-        
-    #If it's a track, invert the normals (invert them back later):
-    if foot_or_track == 'TRACK':
-        if obj and obj.type == 'MESH':
-            bpy.context.view_layer.objects.active = obj
-            obj.data.flip_normals()
+    #make a copy of the prism with its hooks baked in (no operators needed, so nothing
+    #depends on what is selected/active).  Vertices are stored in world space.
+    pris_eval = pris.evaluated_get(depsgraph)
+    dup_mesh = bpy.data.meshes.new_from_object(pris_eval)
+    dup_mesh.transform(pris_eval.matrix_world)
+    dup_mesh.update()
+    dup = bpy.data.objects.new(new_object_name, dup_mesh)
+    (pris.users_collection[0] if pris.users_collection else context.collection).objects.link(dup)
 
     #apply the boolean difference to the duplicate prism:
     bool = dup.modifiers.new (name="Boolean", type="BOOLEAN")
@@ -48,20 +77,31 @@ def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_na
     bool.operation = "DIFFERENCE"
     # Set the modifier object to the track or foot
     bool.object = obj
+    bool.solver = 'EXACT'
     #Maybe allow self-intersection?
     #bool.use_self = True
-    # Apply the modifier
-    bpy.ops.object.modifier_apply ({"object": dup}, modifier=bool.name) #We could comment this out to make things reversible.
 
-    #Reverse the normals back on the track:
-    if foot_or_track == 'TRACK':
-        if obj and obj.type == 'MESH':
-            bpy.context.view_layer.objects.active = obj
+    #If it's a track, invert the normals (and always invert them back afterwards, even on error):
+    flip = (foot_or_track == 'TRACK')
+    if flip:
+        obj.data.flip_normals()
+        obj.data.update()
+    try:
+        # Apply the modifier.  (The old bpy.ops...({"object": dup}, ...) override was removed in Blender 4.0)
+        with context.temp_override(object=dup, active_object=dup, selected_objects=[dup]):
+            bpy.ops.object.modifier_apply(modifier=bool.name)
+    finally:
+        if flip:
             obj.data.flip_normals()
+            obj.data.update()
 
-    #make prism and original object invisible in the viewport:
+    #make prism and original object invisible in the viewport, and leave the new arch selected:
     pris.hide_set(True)
     obj.hide_set(True)
+    for ob in view_layer.objects:
+        ob.select_set(False)
+    dup.select_set(True)
+    view_layer.objects.active = dup
 
 
 
@@ -113,25 +153,18 @@ def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_na
 ##RELATIVE MID DEPTH
     rel_depth = track_depth/axis_length
 
-##PITCH - now done with roll and orientation object.
-    #axis = mpMid - mph.location
-    #pitch = math.degrees(math.asin(axis.z/axis_length))
+##PITCH
+    axis = mpMid - mph.location
+    pitch = math.degrees(math.asin(axis.z/axis_length))
 
 ##ROLL # will need an if statement for left or right.
-    ori = bpy.context.scene.objects.get("orientationLocator") # get the original object by name
-    bpy.ops.object.select_all(action='DESELECT') # deselect all objects
-    ori.select_set(True) # select the original object
-    bpy.ops.object.duplicate_move() # duplicate it and move it zero
-    copy = bpy.data.objects["orientationLocator.001"] # get the copy object by name
-    if copy: # check if the copy object exists
-        bpy.ops.object.visual_transform_apply() # apply its visual transformation
-        rot = copy.rotation_euler # get its euler rotation
-        roll = math.degrees(rot.x) # get the local X rotation in degrees
-        pitch = math.degrees(rot.y) # get the local Z rotation in degrees (axis flipped, so z = y)
-        orientation = math.degrees(rot.z)+90
-        bpy.ops.object.delete() # delete the copy object
-    else: # if the copy object does not exist
-        print("No copy object found") # print an error message
+    # read the constrained (visual) orientation of the orientationLocator straight from the depsgraph,
+    # instead of duplicating it and applying the visual transform with operators
+    ori = bpy.context.scene.objects.get("orientationLocator")
+    view_layer.update()
+    ori_eval = ori.evaluated_get(context.evaluated_depsgraph_get())
+    rot = ori_eval.matrix_world.to_euler('XYZ', Euler((0.0, 0.0, 0.0), 'XYZ'))
+    roll = math.degrees(rot.x) # get the local X rotation in degrees
 
     if left_or_right == 'LEFT':
         roll = roll*-1
@@ -172,56 +205,6 @@ def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_na
 ##RELATIVE ARCH VOLUME  (newest RAV is volume divided by area^1.5
     rav = 100*(volume/(pow(base_area, 1.5)))
 
-##POSITION OF HIGHEST VERTEXT RELATIVE TO AXIS, PERPENDICULAR TO BOTTOM FACE
-    
-    #duplicate dup
-    bpy.ops.object.select_all(action='DESELECT')
-    dup.select_set(True)
-    bpy.ops.object.duplicate_move()
-    dup2 = bpy.data.objects[dup.name + ".001"] # get the copy object by name
-    dup2.name = "tempArch"
-
-    #now move it by -mph
-    dup2.location = dup2.location - mph.location
-
-    #set the pivot to (0,0,0)
-    bpy.context.scene.cursor.location = (0,0,0)
-    bpy.ops.object.origin_set(type='ORIGIN_CURSOR')
-
-    #now rotate dup2 by (roll, pitch, orientation) - note that I'm converting to degrees above, then back to radians here.  Could simplify.
-    dup2.rotation_euler = Euler((-math.radians(pitch), math.radians(roll), -math.radians(orientation)), 'XYZ')
-    #apply those rotations
-    bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
-
-    #now find the xyz location of the highest vertex of dup2
-    highest_vertex = dup2.data.vertices[0]
-    for v in dup2.data.vertices:
-        if v.co.z > highest_vertex.co.z:
-            highest_vertex = v
-    
-    #DEBUGGING let's create an empty axis at the location of that vertex
-    #bpy.ops.object.empty_add(type='PLAIN_AXES', location=highest_vertex.co)
-    #empty = bpy.context.active_object
-    #empty.name = "highestVertex"
-
-    maxArchHeight = highest_vertex.co.z
-    highest_vertex_y_percent = highest_vertex.co.y/axis_length*100
-
-    ##Let's also get centre of mass of that object
-    #with dup2 active and selected, set pivot to geometry
-    bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY')
-    #get the location of the pivot
-    cmPos = dup2.location.y
-    #calculate as %
-    cmPosPC = cmPos/axis_length*100
-
-    #now delete dup2
-    bpy.ops.object.delete()
-
-
-
-
-##ASSIGN VARIABLES TO OBJECT AND DISPLAY
 
     #Print out the values to the console - this is useful for debugging or copy-pasting for individual objects.
     print("RAV: ", rav)
@@ -236,10 +219,6 @@ def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_na
     print("mpA depth: ", mpa.location.z)
     print("mpB depth: ", mpb.location.z)
     print("side: ", left_or_right)
-    print("orientation:", orientation)
-    print("max Arch Height: ", maxArchHeight)
-    print("position of highest vertex: ", highest_vertex_y_percent)
-    print("Centre of Mass: ", cmPosPC)
 
     #Assign variables to the object  
     dup["RAV"] = rav
@@ -254,52 +233,45 @@ def do_the_hard_part (my_track_name, left_or_right, foot_or_track, new_object_na
     dup["mpA Depth"] = mpa.location.z
     dup["mpB Depth"] = mpb.location.z
     dup["Side"] = left_or_right
-    dup["Orientation"] = orientation
-    dup["Max Arch Height"] = maxArchHeight
-    dup["Position of Highest Vertex (p/c len)"] = highest_vertex_y_percent
-    dup["CM Position (p/c len)"] = cmPosPC
+
+    return dup
 
 
-    ##MAKE A PANEL ON THE OBJECT TO VIEW THEM
-    # Create a custom panel class
-    class RAVPanel(bpy.types.Panel):
-        bl_idname = "OBJECT_PT_rav_panel"
-        bl_label = "RAV data2"
-        bl_space_type = 'PROPERTIES'
-        bl_region_type = 'WINDOW'
-        bl_context = "object"
+##A PANEL ON THE OBJECT TO VIEW THE VALUES (only shown for objects that have them).
+#This used to be re-registered inside every Calculate, and errored on every redraw
+#for objects without the RAV properties.
+class RAVPanel(bpy.types.Panel):
+    bl_idname = "OBJECT_PT_rav_panel"
+    bl_label = "RAV data"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "object"
 
-        def draw(self, context):
-            # Create a layout for UI elements
-            layout = self.layout
-            #get the active object
-            panelobj = context.object
-            
-            # Display each variable as a label only if an object is selected
-            if panelobj:
-                #Show values, to 3 decimal places (for now)
-                layout.label(text=f"RAV: {panelobj['RAV']:.3f}")
-                layout.label(text=f"Relative Mid Depth: {panelobj['RMD']:.3f}")
-                layout.label(text=f"Pitch: {panelobj['Pitch']:.3f}")
-                layout.label(text=f"Roll: {panelobj['Roll']:.3f}")
-                layout.label(text=f"Arch Volume: {panelobj['Arch Volume']:.3f}")
-                layout.label(text=f"Base Area: {panelobj['Base Area']:.3f}")
-                layout.label(text=f"Axis Length: {panelobj['Axis Length']:.3f}")
-                layout.label(text=f"Mid Axis Depth: {panelobj['Mid Axis Depth']:.3f}")
-                layout.label(text=f"Heel Depth: {panelobj['Heel Depth']:.3f}")
-                layout.label(text=f"mpA Depth: {panelobj['mpA Depth']:.3f}")
-                layout.label(text=f"mpB Depth: {panelobj['mpB Depth']:.3f}")
-                layout.label(text=f"Side: {panelobj['Side']:s}")
-                layout.label(text=f"Orientation: {panelobj['Orientation']:.3f}")
-                layout.label(text=f"Max Arch Height: {panelobj['Max Arch Height']:.3f}")
-                layout.label(text=f"Position of Highest Vertex (p/c len): {panelobj['Position of Highest Vertex (p/c len)']:.3f}")
-                layout.label(text=f"CM Position (p/c len): {panelobj['CM Position (p/c len)']:.3f}")
-                
-                
-                
-    # Register the panel class
+    _float_props = (
+        ("RAV", "RAV"), ("RMD", "Relative Mid Depth"), ("Pitch", "Pitch"), ("Roll", "Roll"),
+        ("Arch Volume", "Arch Volume"), ("Base Area", "Base Area"), ("Axis Length", "Axis Length"),
+        ("Mid Axis Depth", "Mid Axis Depth"), ("Heel Depth", "Heel Depth"),
+        ("mpA Depth", "mpA Depth"), ("mpB Depth", "mpB Depth"),
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and "RAV" in context.object
+
+    def draw(self, context):
+        layout = self.layout
+        panelobj = context.object
+        #Show values, to 3 decimal places (for now)
+        for key, label in self._float_props:
+            if key in panelobj:
+                layout.label(text=f"{label}: {panelobj[key]:.3f}")
+        if "Side" in panelobj:
+            layout.label(text=f"Side: {panelobj['Side']}")
+
+
+def register():
     bpy.utils.register_class(RAVPanel)
 
-def register(): pass
+def unregister():
+    bpy.utils.unregister_class(RAVPanel)
 
-def unregister(): pass

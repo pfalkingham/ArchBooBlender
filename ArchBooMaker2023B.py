@@ -5,6 +5,10 @@ import os
 from . import MathsPart
 from . import ArchBooSetup2023B
 from . import exportValues
+#import importlib
+#importlib.reload(MathsPart)
+#importlib.reload(ArchBooSetup2023B)
+#importlib.reload(exportValues)
 
 # Define a function that updates the new object name field
 def update_new_object_name(self, context):
@@ -21,8 +25,10 @@ def update_new_object_name(self, context):
 # Define an operator class that runs the setup script
 class RunScriptOperator (bpy.types.Operator):
     bl_idname = "object.run_script"
-    bl_label = "Run Script"
-    
+    bl_label = "Setup Prism"
+    bl_description = "Create the prism and locators (replaces any existing ones)"
+    bl_options = {'REGISTER', 'UNDO'}
+
     def execute (self, context):
         # Put your script for Prism MAKER here
         ArchBooSetup2023B.setup_prism()
@@ -38,8 +44,18 @@ class RunExportOperator (bpy.types.Operator):
         bpy.ops.export_data.some_data('INVOKE_DEFAULT')
         return {'FINISHED'}
     
-# Define a pointer property for the tray object
-bpy.types.Scene.my_track = bpy.props.PointerProperty(name="track", type=bpy.types.Object, update=update_new_object_name)
+    
+###!!!MAY WANT TO REMOVE THIS WHEN IT'S AN ADDON
+# This class closes the panel 
+#class OBJECT_OT_ClosePanel (bpy.types.Operator):
+#    bl_label = "Close"
+#    bl_idname = "object.close_panel"
+#    
+#    def execute (self, context):
+#        # unregister the panel class
+#        bpy.utils.unregister_class (OBJECT_PT_MayaScript)
+#        
+#        return {'FINISHED'}
 
 
 # create a panel in the viewport window
@@ -112,19 +128,22 @@ class OBJECT_OT_selectMpa(bpy.types.Operator):
 class OBJECT_OT_ResetOperation (bpy.types.Operator):
     bl_label = "Reset"
     bl_idname = "object.cancel_operation"
-    
+    bl_options = {'REGISTER', 'UNDO'}
+
     def execute (self, context):
        scene = context.scene
-      
-       # reset the fields to their default values 
+
+       # reset the fields to their default values
        scene.selected_object = ""
        scene.foot_or_track = 'FOOT'
        scene.left_or_right = 'LEFT'
        scene.new_object_name = "arch_"
        scene.my_track = None
        #make sure prism is visible:
-       bpy.context.scene.objects['prism'].hide_set(False)
-       
+       prism = scene.objects.get('prism')
+       if prism is not None:
+           prism.hide_set(False)
+
        return {'FINISHED'}
 
 
@@ -133,18 +152,23 @@ class OBJECT_OT_ResetOperation (bpy.types.Operator):
 class OBJECT_OT_CalculateBoolean (bpy.types.Operator):
     bl_label = "Calculate"
     bl_idname = "object.calculate_boolean"
-    
+    bl_options = {'REGISTER', 'UNDO'}
+
     def execute (self, context):
         scene = context.scene
+        if scene.my_track is None:
+            self.report({'ERROR'}, "Pick a model first")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            self.report({'ERROR'}, "Switch to Object Mode first")
+            return {'CANCELLED'}
         #Call the maths Script
-        
-        ###TEST VARIABLES HERE###
-        print(scene.my_track.name)
-        print(scene.left_or_right)
-        print(scene.foot_or_track)
-        print(scene.new_object_name)
         # Get the values of the object selector and the radio buttons from the context
-        MathsPart.do_the_hard_part(scene.my_track.name, scene.left_or_right, scene.foot_or_track, scene.new_object_name)
+        try:
+            MathsPart.do_the_hard_part(scene.my_track.name, scene.left_or_right, scene.foot_or_track, scene.new_object_name)
+        except RuntimeError as err:
+            self.report({'ERROR'}, str(err))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -159,6 +183,8 @@ def register ():
     bpy.utils.register_class (RunExportOperator)
     bpy.utils.register_class (OBJECT_OT_selectMpa)
     
+    # Define a pointer property for the track/foot object
+    bpy.types.Scene.my_track = bpy.props.PointerProperty(name="track", type=bpy.types.Object, update=update_new_object_name)
     bpy.types.Scene.selected_object = bpy.props.StringProperty ()
     bpy.types.Scene.foot_or_track = bpy.props.EnumProperty (
         items=[
@@ -193,6 +219,7 @@ def unregister ():
     
     
     
+    del bpy.types.Scene.my_track
     del bpy.types.Scene.selected_object
     del bpy.types.Scene.foot_or_track
     del bpy.types.Scene.left_or_right

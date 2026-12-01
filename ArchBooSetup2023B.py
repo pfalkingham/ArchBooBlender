@@ -1,341 +1,178 @@
-# Seetup script for RAVBlender.  Written by Peter FAlkingham, based on Steve Gatesy's Maya version, and with coding help from ChatGPT!
+# Setup script for RAVBlender.  Written by Peter Falkingham, based on Steve Gatesy's Maya version, and with coding help from ChatGPT!
+#
+# Updated for Blender 4.x/5.x:
+#  - the upper locators are now driven directly by the three lower locators (cross product),
+#    rather than by the prism's own face normal.  The old way was a dependency cycle
+#    (prism -> hooks -> upper locators -> drivers -> prism), which newer Blender no longer tolerates.
+#  - the prism mesh is built explicitly so vertex/face order doesn't depend on the cylinder primitive.
+#  - old objects are removed directly rather than via select + delete (which also deleted
+#    anything else the user happened to have selected).
 
 import bpy
-import bmesh
-import math
-from mathutils import Vector
+from mathutils import Matrix, Vector
+
+LOCATOR_NAMES = ("heelLocator", "mpLocatorA", "mpLocatorB")
+UPPER_NAMES = ("heelUp", "aUp", "bUp")
+HIDDEN_COLLECTION = "hiddenLocators"
+
+
+def _remove_existing():
+    for name in ("prism",) + UPPER_NAMES + LOCATOR_NAMES + ("orientationLocator",):
+        ob = bpy.data.objects.get(name)
+        if ob is not None:
+            data = ob.data
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if data is not None and data.users == 0 and isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+
+    sub_coll = bpy.data.collections.get(HIDDEN_COLLECTION)
+    if sub_coll is not None:
+        for ob in list(sub_coll.objects):
+            bpy.data.objects.remove(ob, do_unlink=True)
+        bpy.data.collections.remove(sub_coll)
+
+
+def _new_empty(collection, name, location, size=1.0):
+    ob = bpy.data.objects.new(name, None)
+    ob.empty_display_type = 'PLAIN_AXES'
+    ob.empty_display_size = size
+    ob.location = location
+    collection.objects.link(ob)
+    return ob
+
+
+def _add_upper_drivers(upper, base_prefix, heelLoc, aLoc, bLoc, prism):
+    """Drive 'upper' so it sits above its lower locator, perpendicular to the
+    plane through the three lower locators.  base_prefix is 'h', 'a' or 'b'."""
+    # normal = (B - H) x (A - H), which points 'up' when mpLocatorA is left of mpLocatorB
+    cross = (
+        "(by-hy)*(az-hz)-(bz-hz)*(ay-hy)",
+        "(bz-hz)*(ax-hx)-(bx-hx)*(az-hz)",
+        "(bx-hx)*(ay-hy)-(by-hy)*(ax-hx)",
+    )
+    # (pow() rather than ** keeps this a "simple expression", so it works without Auto Run Python Scripts)
+    length = "max(sqrt(pow(%s,2)+pow(%s,2)+pow(%s,2)),1e-9)" % cross
+
+    fcurves = upper.driver_add("location")
+    for index, fcurve in enumerate(fcurves):
+        drv = fcurve.driver
+        drv.type = 'SCRIPTED'
+        for prefix, target in (("h", heelLoc), ("a", aLoc), ("b", bLoc)):
+            for axis in "xyz":
+                var = drv.variables.new()
+                var.name = prefix + axis
+                var.type = 'TRANSFORMS'
+                var.targets[0].id = target
+                var.targets[0].transform_type = 'LOC_' + axis.upper()
+                var.targets[0].transform_space = 'WORLD_SPACE'
+        var = drv.variables.new()
+        var.name = 'h'
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id = prism
+        var.targets[0].data_path = '["prismHeight"]'
+        # same height as before: (prism scale + 1), where prism scale = prismHeight / 2
+        drv.expression = "%s+(h/2+1)*(%s)/%s" % (base_prefix + "xyz"[index], cross[index], length)
+
 
 def setup_prism():
 
     context = bpy.context
 
-    ###Check if bits exist, and if so, make selectable, then delete
-      # make the prism not directly selectable.  commented for debugging ***
-    if "prism" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["prism"].hide_select = False
-        bpy.data.objects["prism"].hide_set(False)
-        bpy.data.objects["prism"].select_set(True)
-        bpy.ops.object.delete()
-    if "aUp" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["aUp"].hide_select = False 
-        bpy.data.objects["aUp"].select_set(True)
-        bpy.ops.object.delete()
-    if "bUp" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["bUp"].hide_select = False
-        bpy.data.objects["bUp"].select_set(True)
-        bpy.ops.object.delete()
-    if "heelUp" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["heelUp"].hide_select = False
-        bpy.data.objects["heelUp"].select_set(True)
-        bpy.ops.object.delete()
-    if "mpLocatorA" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["mpLocatorA"].select_set(True)
-        bpy.ops.object.delete()
-    if "mpLocatorB" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["mpLocatorB"].select_set(True)
-        bpy.ops.object.delete()
-    if "heelLocator" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["heelLocator"].select_set(True)
-        bpy.ops.object.delete()
-    if "orientationLocator" in bpy.data.objects:
-        # Object exists, select it and delete it
-        bpy.data.objects["orientationLocator"].select_set(True)
-        bpy.ops.object.delete()
+    ###Check if bits exist, and if so, delete
+    _remove_existing()
 
-    #remove sub-collection if it exists:
-    # Get the current collection
-    curr_coll = bpy.context.collection
+    #Get rid of dumb relationship lines (in every 3D view we can find):
+    screen = context.screen
+    if screen is not None:
+        for area in screen.areas:
+            if area.type == "VIEW_3D":
+                area.spaces.active.overlay.show_relationship_lines = False
 
-    # Check if the sub-collection exists
-    sub_coll = curr_coll.children.get("hiddenLocators")
-
-    # If it exists, delete its objects and unlink it from the current collection
-    if sub_coll:
-        # Select all objects in the sub-collection
-        for obj in sub_coll.objects:
-            obj.select_set(True)
-
-        # Delete selected objects
-        bpy.ops.object.delete()
-
-        # Unlink the sub-collection from the current collection
-        curr_coll.children.unlink(sub_coll)
-
-        # Remove the sub-collection data-block
-        bpy.data.collections.remove(sub_coll)
-
-
-    #Get rid of dumb relationship lines:
-    # Get the 3D view area
-    area = next(area for area in bpy.context.screen.areas if area.type == "VIEW_3D")
-    # Get the 3D view space data
-    space = area.spaces.active
-    # Turn off relationship lines
-    space.overlay.show_relationship_lines = False
-
+    curr_coll = context.collection
 
     ###Now do script
-    #create and rename locators
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(0, -2, 0), scale=(1, 1, 1))
-    bpy.context.active_object.name='heelLocator'
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(-1, 1, 0), scale=(1, 1, 1))
-    bpy.context.active_object.name='mpLocatorA'
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(1, 1, 0), scale=(1, 1, 1))
-    bpy.context.active_object.name='mpLocatorB'
+    #create locators
+    heelLoc = _new_empty(curr_coll, "heelLocator", (0, -2, 0))
+    aLoc = _new_empty(curr_coll, "mpLocatorA", (-1, 1, 0))
+    bLoc = _new_empty(curr_coll, "mpLocatorB", (1, 1, 0))
 
+    #create prism.  Vertex order: 0/1 heel low/high, 2/3 mpA low/high, 4/5 mpB low/high
+    verts = [(0, -2, -1), (0, -2, 1), (-1, 1, -1), (-1, 1, 1), (1, 1, -1), (1, 1, 1)]
+    faces = [(0, 1, 3, 2), (2, 3, 5, 4), (4, 5, 1, 0), (1, 5, 3), (0, 2, 4)]
+    mesh = bpy.data.meshes.new("prism")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new("prism", mesh)
+    obj.location = (0, 0, 1)
+    curr_coll.objects.link(obj)
 
-    #create objects to refer to these later - ####delete if not used
-    heelLoc = bpy.data.objects["heelLocator"]
-    aLoc = bpy.data.objects["mpLocatorA"]
-    bLoc = bpy.data.objects["mpLocatorB"]
+    # custom property that sets how tall the prism is
+    obj["prismHeight"] = 2.00
 
-
-    #create and rename prism
-    bpy.ops.mesh.primitive_cylinder_add(vertices=3, radius=2, depth=2, align='WORLD', location=(0, 0, 1), scale=(1, 1, 1))
-    bpy.context.active_object.name='prism'
-    obj = bpy.context.scene.objects["prism"]
-
-    #now make sure lower and upper vertices of prism are in initial position.
-    #heel
-    obj.data.vertices[0].co.y =-2   #lower heel
-    obj.data.vertices[1].co.y =-2   #upper heel
-    #mpa
-    obj.data.vertices[2].co.y =1    #MpA low
-    obj.data.vertices[3].co.y =1    #MpA High
-    obj.data.vertices[2].co.x =-1
-    obj.data.vertices[3].co.x =-1
-    #mpb
-    obj.data.vertices[4].co.y =1    #MPB low
-    obj.data.vertices[5].co.y =1    #MpB high.
-    obj.data.vertices[4].co.x =1
-    obj.data.vertices[5].co.x =1
-
-
-    ####Up to here, we've created a prism, and placed the verticies in the correct place.
-    #now to drive lower vertices by locators:
     #Set up vertex groups to attach hooks to
-    vghl = obj.vertex_groups.new(name="vertexGrp_HeelLow")
-    vghl.add([0], 1.0, "REPLACE")
-    vgal = obj.vertex_groups.new(name="vertexGrp_ALow")
-    vgal.add([2], 1.0, "REPLACE")
-    vgbl = obj.vertex_groups.new(name="vertexGrp_BLow")
-    vgbl.add([4], 1.0, "REPLACE")
+    groups = (
+        ("vertexGrp_HeelLow", 0), ("vertexGrp_ALow", 2), ("vertexGrp_BLow", 4),
+        ("vertexGrp_HeelHigh", 1), ("vertexGrp_AHigh", 3), ("vertexGrp_BHigh", 5),
+    )
+    for group_name, vert_index in groups:
+        obj.vertex_groups.new(name=group_name).add([vert_index], 1.0, "REPLACE")
 
-    vghh = obj.vertex_groups.new(name="vertexGrp_HeelHigh")
-    vghh.add([1], 1.0, "REPLACE")
-    vgah = obj.vertex_groups.new(name="vertexGrp_AHigh")
-    vgah.add([3], 1.0, "REPLACE")
-    vgbh = obj.vertex_groups.new(name="vertexGrp_BHigh")
-    vgbh.add([5], 1.0, "REPLACE")
+    #create upper locators (small, in their own collection to keep the outliner tidy)
+    sub_coll = bpy.data.collections.new(HIDDEN_COLLECTION)
+    curr_coll.children.link(sub_coll)
+    hUpLoc = _new_empty(sub_coll, "heelUp", (0, -2, 2), 0.2)
+    aUpLoc = _new_empty(sub_coll, "aUp", (-1, 1, 2), 0.2)
+    bUpLoc = _new_empty(sub_coll, "bUp", (1, 1, 2), 0.2)
 
-    #Now constrain lower vertices to locators
-    #constrain vertex 0 to heelLocator
-    mod = obj.modifiers.new("heelHook", "HOOK")
-    mod.object = bpy.data.objects["heelLocator"]
-    mod.vertex_group = "vertexGrp_HeelLow"
-    mod.strength = 1.
-    #constrain vertex 1 to mpA
-    mod = obj.modifiers.new("mpAHook", "HOOK")
-    mod.object = bpy.data.objects["mpLocatorA"]
-    mod.vertex_group = "vertexGrp_ALow"
-    mod.strength = 1.
-    #constrain vertex 2 to mpB
-    mod = obj.modifiers.new("mpBHook", "HOOK")
-    mod.object = bpy.data.objects["mpLocatorB"]
-    mod.vertex_group = "vertexGrp_BLow"
-    mod.strength = 1.
-
-
-    #####So far, create prism and locators, then hook lower vertices to locators. 
-    ###Now create upper locators
-    #create locators for upper:
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(0, -2, 2), radius = 0.2)
-    bpy.context.active_object.name='heelUp'
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(-1, 1, 2), radius = 0.2)
-    bpy.context.active_object.name='aUp'
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(1, 1, 2), radius = 0.2)
-    bpy.context.active_object.name='bUp'
-
-    #create objects to refer to these later - ####delete if not used
-    hUpLoc = bpy.data.objects["heelUp"]
-    aUPLoc = bpy.data.objects["aUp"]
-    bUPLoc = bpy.data.objects["bUp"]
-
-    #attach with hooks.
-    #Now constrain lower vertices to locators
-    #constrain vertex 0 to heelLocator
-    mod = obj.modifiers.new("heelUpHook", "HOOK")
-    mod.object = bpy.data.objects["heelUp"]
-    mod.vertex_group = "vertexGrp_HeelHigh"
-    mod.strength = 1.
-    #constrain vertex 1 to mpA
-    mod = obj.modifiers.new("mpuAHook", "HOOK")
-    mod.object = bpy.data.objects["aUp"]
-    mod.vertex_group = "vertexGrp_AHigh"
-    mod.strength = 1.
-    #constrain vertex 2 to mpB
-    mod = obj.modifiers.new("mpuBHook", "HOOK")
-    mod.object = bpy.data.objects["bUp"]
-    mod.vertex_group = "vertexGrp_BHigh"
-    mod.strength = 1.
+    #hook the six vertices to the six locators
+    hooks = (
+        ("heelHook", heelLoc, "vertexGrp_HeelLow"),
+        ("mpAHook", aLoc, "vertexGrp_ALow"),
+        ("mpBHook", bLoc, "vertexGrp_BLow"),
+        ("heelUpHook", hUpLoc, "vertexGrp_HeelHigh"),
+        ("mpuAHook", aUpLoc, "vertexGrp_AHigh"),
+        ("mpuBHook", bUpLoc, "vertexGrp_BHigh"),
+    )
+    group_vert = dict(groups)
+    for hook_name, hook_object, group_name in hooks:
+        mod = obj.modifiers.new(hook_name, "HOOK")
+        mod.object = hook_object
+        mod.vertex_group = group_name
+        mod.strength = 1.
+        # make the vertex sit exactly on its locator, wherever the locator goes
+        mod.matrix_inverse = Matrix.Translation(-Vector(verts[group_vert[group_name]]))
 
     ##
-    #drivers!
+    #drivers!  Upper locators follow the lower ones, offset along the base-triangle normal.
     ##
+    _add_upper_drivers(hUpLoc, "h", heelLoc, aLoc, bLoc, obj)
+    _add_upper_drivers(aUpLoc, "a", heelLoc, aLoc, bLoc, obj)
+    _add_upper_drivers(bUpLoc, "b", heelLoc, aLoc, bLoc, obj)
 
+    #drive prism scale with prismHeight
+    for fcurve in obj.driver_add("scale"):
+        var = fcurve.driver.variables.new()
+        var.name = 'scaleDriver'
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id = obj
+        var.targets[0].data_path = '["prismHeight"]'
+        fcurve.driver.expression = "scaleDriver/2"
 
-    #For Heel
-    driver = bpy.data.objects["heelUp"].driver_add("location")
-
-    ####THE FOLLOWING LOOP WAS OPTIMIZED FROM MY ORIGINAL CODE BY CHATGPT:
-
-    # Create a list of tuples containing the driver index, data path for the
-    # bottomHeel variable, and data path for the normVec variable
-    drivers = [(0, 'location[0]', 'data.polygons[4].normal[0]'),(1, 'location[1]', 'data.polygons[4].normal[1]'),(2, 'location[2]', 'data.polygons[4].normal[2]')]
-
-    # Iterate over the list of drivers
-    for index, bottom_heel_path, norm_vec_path in drivers:
-        # Create the bottomHeel variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[0].name = 'bottomHeel'
-        driver[index].driver.variables[0].type = 'SINGLE_PROP'
-        driver[index].driver.variables[0].targets[0].id = bpy.data.objects["heelLocator"]
-        driver[index].driver.variables[0].targets[0].data_path = bottom_heel_path
-        # Create the normVec variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[1].name = 'normVec'
-        driver[index].driver.variables[1].type = 'SINGLE_PROP'
-        driver[index].driver.variables[1].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[1].targets[0].data_path = norm_vec_path
-        # Create the offset variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[2].name = 'offset'
-        driver[index].driver.variables[2].type = 'SINGLE_PROP'
-        driver[index].driver.variables[2].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[2].targets[0].data_path = 'scale.z'
-        # Set the expression for the driver
-        driver[index].driver.expression = "bottomHeel+(normVec*-1*(offset+1))"
-
-
-    #for MPA
-    driver = bpy.data.objects["aUp"].driver_add("location")
-
-    ####THE FOLLOWING LOOP WAS OPTIMIZED FROM MY ORIGINAL CODE BY CHATGPT:
-
-    # Create a list of tuples containing the driver index, data path for the
-    # bottomHeel variable, and data path for the normVec variable
-    drivers = [(0, 'location[0]', 'data.polygons[4].normal[0]'),(1, 'location[1]', 'data.polygons[4].normal[1]'),(2, 'location[2]', 'data.polygons[4].normal[2]')]
-
-    # Iterate over the list of drivers
-    for index, bottom_heel_path, norm_vec_path in drivers:
-        # Create the bottomHeel variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[0].name = 'bottomA'
-        driver[index].driver.variables[0].type = 'SINGLE_PROP'
-        driver[index].driver.variables[0].targets[0].id = bpy.data.objects["mpLocatorA"]
-        driver[index].driver.variables[0].targets[0].data_path = bottom_heel_path
-        # Create the normVec variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[1].name = 'normVec'
-        driver[index].driver.variables[1].type = 'SINGLE_PROP'
-        driver[index].driver.variables[1].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[1].targets[0].data_path = norm_vec_path
-        # Create the offset variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[2].name = 'offset'
-        driver[index].driver.variables[2].type = 'SINGLE_PROP'
-        driver[index].driver.variables[2].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[2].targets[0].data_path = 'scale.z'
-        # Set the expression for the driver
-        driver[index].driver.expression = "bottomA+(normVec*-1*(offset+1))"
-        
-        
-    #For MPB
-    #for MPA
-    driver = bpy.data.objects["bUp"].driver_add("location")
-
-    ####THE FOLLOWING LOOP WAS OPTIMIZED FROM MY ORIGINAL CODE BY CHATGPT:
-
-    # Create a list of tuples containing the driver index, data path for the
-    # bottomHeel variable, and data path for the normVec variable
-    drivers = [(0, 'location[0]', 'data.polygons[4].normal[0]'),(1, 'location[1]', 'data.polygons[4].normal[1]'),(2, 'location[2]', 'data.polygons[4].normal[2]')]
-
-    # Iterate over the list of drivers
-    for index, bottom_heel_path, norm_vec_path in drivers:
-        # Create the bottomHeel variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[0].name = 'bottomB'
-        driver[index].driver.variables[0].type = 'SINGLE_PROP'
-        driver[index].driver.variables[0].targets[0].id = bpy.data.objects["mpLocatorB"]
-        driver[index].driver.variables[0].targets[0].data_path = bottom_heel_path
-        # Create the normVec variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[1].name = 'normVec'
-        driver[index].driver.variables[1].type = 'SINGLE_PROP'
-        driver[index].driver.variables[1].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[1].targets[0].data_path = norm_vec_path
-        # Create the offset variable
-        driver[index].driver.variables.new()
-        driver[index].driver.variables[2].name = 'offset'
-        driver[index].driver.variables[2].type = 'SINGLE_PROP'
-        driver[index].driver.variables[2].targets[0].id = bpy.data.objects["prism"]
-        driver[index].driver.variables[2].targets[0].data_path = 'scale.z'
-        # Set the expression for the driver
-        driver[index].driver.expression = "bottomB+(normVec*-1*(offset+1))"
-        
-
-    #add a custom property to the prism that drives xyz scale
-    # Add a custom property called "PrismHeight"
-    bpy.data.objects['prism']['prismHeight'] = 2.00
-
-
-    #drive prism scale with this
-    driver = bpy.data.objects["prism"].driver_add("scale")
-    for x in range(0,3):
-        print(x)
-        driver[x].driver.variables.new()
-        driver[x].driver.variables[0].name = 'scaleDriver'
-        driver[x].driver.variables[0].type = 'SINGLE_PROP'
-        driver[x].driver.variables[0].targets[0].id = bpy.data.objects["prism"]
-        driver[x].driver.variables[0].targets[0].data_path = "[\"prismHeight\"]"
-        driver[x].driver.expression = "scaleDriver/2"
-
-    #make the prism not selectable
-    bpy.data.objects["prism"].hide_select = True  # make the prism not directly selectable.  commented for debugging ***
-    bpy.data.objects["aUp"].hide_select = True 
-    bpy.data.objects["bUp"].hide_select = True 
-    bpy.data.objects["heelUp"].hide_select = True 
-
-
-    ### make the upper locators not selectable
-    #possibly already done?
-
+    #make the prism and upper locators not selectable
+    obj.hide_select = True
+    aUpLoc.hide_select = True
+    bUpLoc.hide_select = True
+    hUpLoc.hide_select = True
 
     ###check if material exists, and if not, create and apply to prism.
-    # Get the existing material by name
-    prismat = bpy.data.materials.get ("PrismYellow")
-
-    # If it does not exist, create a new one
+    prismat = bpy.data.materials.get("PrismYellow")
     if prismat is None:
-        prismat = bpy.data.materials.new (name="PrismYellow")
+        prismat = bpy.data.materials.new(name="PrismYellow")
         prismat.diffuse_color = (0.5, 0.5, 0, 1)
-
-    # Assign the material to the duplicate object
     obj.active_material = prismat
 
-
     ###Create and attach orientationLocator
-    bpy.ops.object.empty_add(type='PLAIN_AXES', align='WORLD', location=(0, 0, 0), scale=(1, 1, 1))
-    bpy.context.active_object.name='orientationLocator'
-
-    ori = bpy.context.scene.objects.get("orientationLocator")
+    ori = _new_empty(sub_coll, "orientationLocator", (0, 0, 0))
 
     # Add a copy location constraint to make the orientationLocator copy the location of mpa
     copy_loc_mpa = ori.constraints.new('COPY_LOCATION')
@@ -357,35 +194,15 @@ def setup_prism():
     orient_a.track_axis = 'TRACK_NEGATIVE_Y'
     orient_a.lock_axis = 'LOCK_X'
 
-    ###move upper locators + orientationLocator to a new [hidden] collection to clean up outliner.
+    # leave the heel locator selected and active, ready to be placed
+    context.view_layer.update()
+    for ob in context.view_layer.objects:
+        if ob is not None:
+            ob.select_set(False)
+    heelLoc.select_set(True)
+    context.view_layer.objects.active = heelLoc
 
-    # Get the current collection
-    curr_coll = bpy.context.collection
-
-    # Create a new sub-collection
-    sub_coll = bpy.data.collections.new("hiddenLocators")
-
-    # Link the sub-collection to the current collection
-    curr_coll.children.link(sub_coll)
-
-    # List of object names to move
-    obj_names = ["aUp", "bUp", "heelUp", "orientationLocator"]
-
-    # Loop through all objects in data
-    for objs in bpy.data.objects:
-        # Check if object name is in the list
-        if objs.name in obj_names:
-            # Loop through all collections the obj is linked to
-            for coll in objs.users_collection:
-                # Unlink the object
-                coll.objects.unlink(objs)
-
-            # Link the object to the sub-collection
-            sub_coll.objects.link(objs)
-
-    #Would like to toggle visibility of that sub-collection.
-    
-    return{'FINISHED'}
+    return {'FINISHED'}
 
 def register(): pass
 
