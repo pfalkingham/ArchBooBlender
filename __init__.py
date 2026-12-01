@@ -1,7 +1,7 @@
 bl_info = {
     "name": "ArchBooMaker2023Blender",
     "author": "Peter L. Falkingham (with help from Bing/ChatGPT)",
-    "version": (1, 0),
+    "version": (1, 2),
     "blender": (3, 4, 1),
     "location": "",
     "description": "Addon for generating RAV and other variables of foot and track arches",
